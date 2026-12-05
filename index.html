@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;700&display=swap">
+<style>
+  :root {
+    --bg: #e9eef1;
+    --panel: #ffffff;
+    --ink: #17252e;
+    --muted: #62747f;
+    --line: #d5dde2;
+    --accent: #0c6b6b;
+    --accent-ink: #ffffff;
+    --theirs: #e4eaee;
+    --danger: #b3382c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #10181d; --panel: #18242b; --ink: #e6edf1; --muted: #8fa1ac;
+      --line: #2a3a44; --accent: #2fa3a0; --accent-ink: #06201f; --theirs: #243742; --danger: #ff8a7d;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: "Figtree", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  button, input { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* join screen */
+  #join { min-height: 100%; display: grid; place-items: center; padding: 24px; }
+  #join form { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; width: min(380px, 100%); display: grid; gap: 14px; }
+  #join h1 { margin: 0 0 4px; font-size: 1.5rem; }
+  label { display: grid; gap: 6px; font-size: .9rem; color: var(--muted); }
+  input[type=text] { background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; color: var(--ink); }
+  .btn { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 700; cursor: pointer; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  #join-error { color: var(--danger); min-height: 1.2em; font-size: .9rem; margin: 0; }
+
+  /* chat screen */
+  #chat { height: 100%; display: none; grid-template-columns: 240px 1fr; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); padding: 20px; overflow-y: auto; }
+  aside h2 { margin: 0 0 4px; font-size: 1.1rem; }
+  aside p { margin: 0 0 18px; color: var(--muted); font-size: .85rem; }
+  #users { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  #users li { display: flex; align-items: center; gap: 8px; }
+  #users li::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+  main { display: grid; grid-template-rows: 1fr auto auto; min-width: 0; height: 100%; }
+  #messages { overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 6px; }
+  .msg { max-width: min(70%, 560px); padding: 8px 12px; border-radius: 12px; background: var(--theirs); overflow-wrap: anywhere; }
+  .msg.mine { align-self: flex-end; background: var(--accent); color: var(--accent-ink); }
+  .msg .meta { font-size: .75rem; opacity: .75; margin-bottom: 2px; }
+  .system { align-self: center; color: var(--muted); font-size: .8rem; padding: 4px 0; }
+  #typing { height: 22px; padding: 0 20px; color: var(--muted); font-size: .8rem; }
+  #composer { display: flex; gap: 10px; padding: 12px 20px 20px; border-top: 1px solid var(--line); background: var(--panel); }
+  #composer input { flex: 1; }
+  #status { position: fixed; top: 10px; right: 14px; font-size: .8rem; color: var(--muted); }
+
+  @media (max-width: 640px) {
+    #chat { grid-template-columns: 1fr; }
+    aside { display: none; }
+    .msg { max-width: 85%; }
+  }
+</style>
+</head>
+<body>
+<div id="status" role="status"></div>
+
+<section id="join">
+  <form id="join-form">
+    <h1>Join a chat room</h1>
+    <label>Your name <input type="text" id="username" maxlength="20" required autocomplete="off"></label>
+    <label>Room <input type="text" id="room" maxlength="30" value="general" autocomplete="off"></label>
+    <p id="join-error" role="alert"></p>
+    <button class="btn" type="submit">Join room</button>
+  </form>
+</section>
+
+<section id="chat">
+  <aside>
+    <h2 id="room-title"></h2>
+    <p>People here now</p>
+    <ul id="users"></ul>
+  </aside>
+  <main>
+    <div id="messages" aria-live="polite"></div>
+    <div id="typing"></div>
+    <form id="composer">
+      <input type="text" id="text" maxlength="1000" placeholder="Write a message" autocomplete="off">
+      <button class="btn" type="submit">Send</button>
+    </form>
+  </main>
+</section>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let ws, me = null, joinArgs = null, reconnectDelay = 1000;
+  const typingUsers = new Set();
+  let typingTimer = null, iAmTyping = false;
+
+  function connect() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(`${proto}://${location.host}`);
+    ws.onopen = () => {
+      reconnectDelay = 1000;
+      $("status").textContent = "";
+      if (joinArgs) ws.send(JSON.stringify({ type: "join", ...joinArgs })); // rejoin after reconnect
+    };
+    ws.onmessage = (e) => handle(JSON.parse(e.data));
+    ws.onclose = () => {
+      $("status").textContent = "Disconnected. Reconnecting...";
+      setTimeout(connect, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+    };
+  }
+
+  function handle(m) {
+    switch (m.type) {
+      case "joined":
+        me = m.username;
+        $("join").style.display = "none";
+        $("chat").style.display = "grid";
+        $("room-title").textContent = "#" + m.room;
+        $("messages").innerHTML = "";
+        $("text").focus();
+        break;
+      case "history": m.messages.forEach(addMessage); break;
+      case "message": addMessage(m.message); typingUsers.delete(m.message.user); renderTyping(); break;
+      case "system": addSystem(m.text); break;
+      case "presence": renderUsers(m.users); break;
+      case "typing":
+        m.isTyping ? typingUsers.add(m.user) : typingUsers.delete(m.user);
+        renderTyping();
+        break;
+      case "error":
+        if (me) addSystem(m.text); else { $("join-error").textContent = m.text; joinArgs = null; }
+        break;
+    }
+  }
+
+  function addMessage(msg) {
+    const el = document.createElement("div");
+    el.className = "msg" + (msg.user === me ? " mine" : "");
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const time = new Date(msg.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    meta.textContent = (msg.user === me ? "You" : msg.user) + " at " + time;
+    const body = document.createElement("div");
+    body.textContent = msg.text; // textContent prevents XSS
+    el.append(meta, body);
+    appendAndScroll(el);
+  }
+
+  function addSystem(text) {
+    const el = document.createElement("div");
+    el.className = "system";
+    el.textContent = text;
+    appendAndScroll(el);
+  }
+
+  function appendAndScroll(el) {
+    const box = $("messages");
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    box.appendChild(el);
+    if (nearBottom || el.classList.contains("mine")) box.scrollTop = box.scrollHeight;
+  }
+
+  function renderUsers(users) {
+    const ul = $("users");
+    ul.innerHTML = "";
+    users.forEach((u) => { const li = document.createElement("li"); li.textContent = u === me ? u + " (you)" : u; ul.appendChild(li); });
+  }
+
+  function renderTyping() {
+    const names = [...typingUsers];
+    $("typing").textContent = names.length === 0 ? "" : names.length === 1 ? `${names[0]} is typing...` : `${names.join(", ")} are typing...`;
+  }
+
+  $("join-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    $("join-error").textContent = "";
+    joinArgs = { username: $("username").value.trim(), room: $("room").value.trim() || "general" };
+    ws.send(JSON.stringify({ type: "join", ...joinArgs }));
+  });
+
+  $("composer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = $("text").value.trim();
+    if (!text) return;
+    ws.send(JSON.stringify({ type: "message", text }));
+    $("text").value = "";
+    stopTyping();
+  });
+
+  $("text").addEventListener("input", () => {
+    if (!iAmTyping) { iAmTyping = true; ws.send(JSON.stringify({ type: "typing", isTyping: true })); }
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(stopTyping, 1500);
+  });
+  function stopTyping() {
+    clearTimeout(typingTimer);
+    if (iAmTyping) { iAmTyping = false; ws.send(JSON.stringify({ type: "typing", isTyping: false })); }
+  }
+
+  connect();
+</script>
+</body>
+</html>
